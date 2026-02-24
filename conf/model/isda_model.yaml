@@ -1,0 +1,53 @@
+name: isda
+phase: default
+
+target:
+  _target_: src.model.isda_trainer.ISDATrainer
+  model:
+    embed_dim: 128
+    future_steps: 60
+    num_heads: 8
+    mlp_ratio: 4.0
+    qkv_bias: False
+    drop_path: 0.2
+    num_modes: 6
+    use_social_update: True
+    intent_coarse_to_fine: False
+    use_heading: True
+    # 是否在每个 segment 后更新 intent token
+    # True: 当前 ISDA 做法（intent 会随段更新）
+    # False: DeMo_ar 风格（固定初始 intent，每段使用同一份 token）
+    intent_update: True
+    # Intent refine 阶段，motion_last 输入到 intent_stream 时是否 detach
+    # 可选值：
+    # - no_detach: 始终不 detach（默认）
+    # - detach: 始终 detach
+    # - 2_stages: 两阶段策略，前期 detach，后期不 detach
+    detach_intent_input_mode: detach
+    # 仅在 detach_intent_input_mode=2_stages 时生效：
+    # current_epoch < detach_intent_switch_epoch 时 detach，之后不 detach
+    detach_intent_switch_epoch: 40
+    # 模态概率 pi 的建模方式
+    # 可选值：
+    # - fusion: intent(Q) attend motion(KV)，再与 intent 拼接后预测 pi
+    # - motion: 仅基于 motion（learnable query attend 各段 motion）预测 pi
+    pi_mode: motion
+    # MotionStream 的段间建模方式
+    # 可选值：
+    # - base: 仅段内建模（map/social/mode + intra-segment BiMamba）
+    # - temporal_attn: 在 base 上增加“当前段 → 历史段 motion_last”的跨段注意力，即类似DONUT同款KV cache
+    motion_mode: base
+    # 是否启用 DONUT-style MotionRefiner
+    # True: proposer 后再做 residual refinement（位置/航向残差修正，scale/conc 独立重估）
+    # False: 直接使用 proposer 输出
+    use_refiner: False
+  pretrained_weights: ${pretrained_weights}
+  lr: ${lr}
+  weight_decay: ${weight_decay}
+  epochs: ${epochs}
+  warmup_epochs: ${warmup_epochs}
+  # ISDA-specific loss weights
+  lambda_heading: 0.1
+  lambda_phys: 0.2
+  lambda_cont: 0.1
+  lambda_others: 1.0

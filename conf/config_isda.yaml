@@ -1,0 +1,36 @@
+defaults:
+  - datamodule: av2_isda
+  - model: isda_model
+
+hydra:
+  run:
+    dir: outputs/${output}/${now:%Y%m%d-%H%M%S}
+
+seed: 2024
+monitor: val_minFDE6
+save_top_k: 10
+
+data_root:
+checkpoint:
+pretrained_weights:
+output: isda_${datamodule.name}_${model.name}
+
+# trainer
+num_workers: 4
+gpus: 8
+sync_bn: true
+batch_size: 16
+epochs: 64
+warmup_epochs: 8
+
+# optimizer
+lr: 3e-3
+weight_decay: 1e-2
+gradient_clip_val: 5
+gradient_clip_algorithm: norm
+
+limit_train_batches:
+limit_val_batches:
+limit_test_batches:
+log_model: all
+test: false
