@@ -12,16 +12,17 @@ cd "$(dirname "$0")"
 : "${NUM_WORKERS:=4}"
 : "${EPOCHS:=64}"
 : "${DATA_ROOT:=data/DeMo_processed}"
+: "${PI_MODE:=motion}"
 
 # Extra Hydra overrides from command line (optional)
 EXTRA_ARGS=("$@")
 
 run_exp () {
-  local pi_mode="$1"
+  local use_refiner="$1"
   local tag="$2"
 
   echo "============================================================"
-  echo "[START] ${tag} | pi_mode=${pi_mode} | use_refiner=False"
+  echo "[START] ${tag} | pi_mode=${PI_MODE} | use_refiner=${use_refiner}"
   echo "============================================================"
 
   CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES}" \
@@ -31,8 +32,8 @@ run_exp () {
     num_workers="${NUM_WORKERS}" \
     epochs="${EPOCHS}" \
     datamodule.target.data_root="${DATA_ROOT}" \
-    model.target.model.pi_mode="${pi_mode}" \
-    model.target.model.use_refiner=False \
+    model.target.model.pi_mode="${PI_MODE}" \
+    model.target.model.use_refiner="${use_refiner}" \
     output="${tag}" \
     "${EXTRA_ARGS[@]}"
 
@@ -40,7 +41,7 @@ run_exp () {
 }
 
 # ===== Serial experiments =====
-run_exp motion "exp1_pi_motion_self_attn"
-run_exp fusion "exp1_pi_fusion_self_attn"
+run_exp False "exp1_refiner_off"
+run_exp True "exp1_refiner_on"
 
 echo "All experiments finished."

@@ -428,6 +428,14 @@ class ISDATrainer(pl.LightningModule):
             y,
         )
 
+        # ── L_laplace_prop (Laplace NLL + soft cross-entropy for proposer) ───
+        l_laplace_prop = torch.zeros(1, device=y_hat.device).squeeze()
+        if out.get("y_hat_prop") is not None and out.get("scal_prop") is not None:
+            l_laplace_prop = self.laplace_loss.compute(
+                {'traj': out["y_hat_prop"], 'scale': out["scal_prop"], 'probs': pi, 'focal_mask': focal_mask.float()},
+                y,
+            )
+
         # ── L_phys ───────────────────────────────────────────────────────────
         l_phys = self._physics_loss(out, data, best_intent)
 
@@ -445,6 +453,7 @@ class ISDATrainer(pl.LightningModule):
             + self.lambda_heading * l_head_prop
             + l_cls
             + l_laplace
+            + l_laplace_prop
             + self.lambda_phys * l_phys
             + self.lambda_cont * l_cont
             + self.lambda_others * l_others
@@ -458,6 +467,7 @@ class ISDATrainer(pl.LightningModule):
             "l_head_prop": l_head_prop.item() if isinstance(l_head_prop, torch.Tensor) else float(l_head_prop),
             "l_cls": l_cls.item(),
             "l_laplace": l_laplace.item(),
+            "l_laplace_prop": l_laplace_prop.item() if isinstance(l_laplace_prop, torch.Tensor) else float(l_laplace_prop),
             "l_phys": l_phys.item() if isinstance(l_phys, torch.Tensor) else float(l_phys),
             "l_cont": l_cont.item() if isinstance(l_cont, torch.Tensor) else float(l_cont),
             "l_others": l_others.item() if isinstance(l_others, torch.Tensor) else float(l_others),

@@ -475,7 +475,7 @@ class MotionRefiner(nn.Module):
 
         # Independent scale (DONUT refiner style: no cumsum, per-timestep)
         scale_raw = self.scale_head(feat)                          # (B, K, L, 2)
-        refined_scale = 0.1 + F.elu(scale_raw) + 1.0              # (B, K, L, 2)
+        refined_scale = F.elu(scale_raw, alpha=1.0) + 1.0 + 1e-4   # (B, K, L, 2)
 
         # Residual heading correction on detached proposal
         heading_corr = self.heading_head(feat).squeeze(-1)         # (B, K, L)
