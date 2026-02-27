@@ -1,5 +1,5 @@
 """
-ISDA training entry-point.
+ISDA v2 training entry-point.
 
 Usage:
   python train_isda.py data_root=/path/to/DeMo_processed gpus=8 batch_size=16
@@ -67,13 +67,12 @@ def main(conf):
 
     # Save config + source snapshot
     os.system(f"cp -a conf {output_dir}")
-    # os.system(f"cp -a src  {output_dir}")
 
     with open(f'{output_dir}/model.txt', 'w') as f:
-        original_stdout = sys.stdout  
-        sys.stdout = f  
-        print(model)  
-        sys.stdout = original_stdout  
+        original_stdout = sys.stdout
+        sys.stdout = f
+        print(model)
+        sys.stdout = original_stdout
     datamodule = instantiate(conf.datamodule.target)
     trainer.fit(model, datamodule, ckpt_path=conf.checkpoint)
     results = trainer.validate(model, datamodule.val_dataloader())

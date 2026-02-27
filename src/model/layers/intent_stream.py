@@ -1,14 +1,20 @@
 """
-Intent Stream for ISDA.
+Intent Stream for ISDA (plan_revised §1).
 
-Maintains a slowly-evolving set of K intent tokens.
-Each segment performs a coarse-to-fine refinement:
-  - Segments 0-1: global scene cross-attn (large receptive field)
-  - Segments 2-3: nearby lane cross-attn (medium receptive field)
-  - Segments 4-5: local map cross-attn  (small receptive field)
+Maintains K intent tokens (B, K, C) modelling spatial intent ("where to go").
 
-After motion decoding, a gated residual update from the motion stream
-feeds back into the intent tokens (motion → intent, with restricted amplitude).
+Per-segment independent processing:
+  1. Map cross-attn: intent Q × map KV — lane structure guides spatial intent
+  2. Social cross-attn: intent Q × social KV — surrounding agent behaviour informs intent
+  3. Mode self-attn: K modes interact, maintaining diversity
+  4. Auxiliary output: decode K coarse trajectories (best-of-K auxiliary supervision)
+  5. Output becomes the new intent_tokens (direct update, no gate)
+
+Both streams interact with the full scene context (map + social), matching DeMo's
+design where all query types attend to the complete scene encoding.
+
+Intent and State are orthogonal: Intent differentiates on K dimension (modes),
+State differentiates on L dimension (time steps).
 """
 
 import torch
@@ -17,21 +23,28 @@ from .transformer_blocks import Cross_Block, Block
 
 
 class IntentStream(nn.Module):
-    """Coarse-to-fine intent stream with gated updates."""
+    """Intent stream with scene cross-attn, mode self-attn, and coarse aux output."""
 
     def __init__(
         self,
         dim: int = 128,
         num_modes: int = 6,
-        intent_coarse_to_fine: bool = False,
+        num_segments: int = 6,
+        segment_len: int = 10,
+        scene_context: str = "split",
     ) -> None:
         super().__init__()
         self.dim = dim
         self.num_modes = num_modes
-        self.intent_coarse_to_fine = intent_coarse_to_fine
+        self.num_segments = num_segments
+        self.segment_len = segment_len
+        self.scene_context = scene_context
+
+        assert scene_context in ("split", "concat"), (
+            f"Invalid scene_context='{scene_context}'. Choose 'split' or 'concat'."
+        )
 
         # ── Initialisation ──────────────────────────────────────────────────
-        # Base intent token comes from focal-agent encoding
         self.intent_init = nn.Sequential(
             nn.Linear(dim, dim),
             nn.GELU(),
@@ -42,48 +55,39 @@ class IntentStream(nn.Module):
         self.multi_modal_query_embedding = nn.Embedding(num_modes, dim)
         self.register_buffer("modal", torch.arange(num_modes).long())
 
-        # ── Intent refinement ───────────────────────────────────────────────
-        # Default: one shared 2-layer cross-attn stack for all segments.
-        # Optional: coarse-to-fine with 3 separate stacks (global/local/fine).
-        if intent_coarse_to_fine:
-            # Segments 0-1: global
-            self.intent_global_refine = nn.ModuleList(
-                [Cross_Block(dim=dim) for _ in range(2)]
+        if self.scene_context == "split":
+            # ── Separate map + social cross-attention ────────────────────────
+            self.map_cross_attn = nn.ModuleList(
+                [Cross_Block(dim=dim) for _ in range(3)]
             )
-            # Segments 2-3: medium / nearby lanes
-            self.intent_local_refine = nn.ModuleList(
-                [Cross_Block(dim=dim) for _ in range(2)]
+            self.social_cross_attn = nn.ModuleList(
+                [Cross_Block(dim=dim) for _ in range(3)]
             )
-            # Segments 4-5: fine / local map
-            self.intent_fine_refine = nn.ModuleList(
-                [Cross_Block(dim=dim) for _ in range(2)]
-            )
-        else:
-            self.intent_refine = nn.ModuleList(
-                [Cross_Block(dim=dim) for _ in range(2)]
+        else:  # "concat"
+            # ── Single scene cross-attention (DeMo-style) ───────────────────
+            self.scene_cross_attn = nn.ModuleList(
+                [Cross_Block(dim=dim) for _ in range(3)]
             )
 
-        # ── Intent self-attention (IntentG-style) ─────────────────────────
-        # Apply self-attn on K intent tokens after context cross-attn,
-        # to explicitly model inter-intent interaction/disentanglement.
-        self.intent_self_refine = nn.ModuleList(
-            [Block(dim=dim) for _ in range(2)]
+        # ── Mode self-attention (K modes interact) ──────────────────────────
+        self.mode_self_attn = nn.ModuleList(
+            [Block(dim=dim) for _ in range(3)]
         )
-        # Per-mode identity embedding for self-attn anchor (Fix 3)
-        self.mode_id_embed_self = nn.Embedding(num_modes, dim)
 
-        # ── Motion cross-attention for intent (Fix 5) ────────────────────────
-        # Motion features directly attend to intent (not just gate)
-        # so intent can read what each mode actually predicted.
-        self.motion_cross_attn = Cross_Block(dim=dim)
-
-        # ── Motion → intent gated feedback ──────────────────────────────────
-        # Reads motion last-step feature to compute intent update
-        self.motion_feedback_proj = nn.Linear(dim, dim)
-        # Gate: sigmoid output limits how much intent is updated each segment
-        self.gate = nn.Sequential(
-            nn.Linear(dim * 2, dim),
-            nn.Sigmoid(),
+        # ── Auxiliary coarse trajectory head (l_intent_aux) ─────────────────
+        # Predicts raw per-segment displacements (B, K, L, 2) from intent features.
+        # Loss function converts to absolute positions using GT segment starts,
+        # decoupled from proposer's position accumulation (no cascade error).
+        self.coarse_traj_head = nn.Sequential(
+            nn.Linear(dim, 256),
+            nn.GELU(),
+            nn.Linear(256, segment_len * 2),
+        )
+        # Coarse probability head
+        self.coarse_prob_head = nn.Sequential(
+            nn.Linear(dim, 64),
+            nn.GELU(),
+            nn.Linear(64, 1),
         )
 
     # ────────────────────────────────────────────────────────────────────────
@@ -96,122 +100,105 @@ class IntentStream(nn.Module):
             intent_tokens: (B, K, C)
         """
         B = encoding.size(0)
-        focal_feat = encoding[:, 0]                               # (B, C)
-        base = self.intent_init(focal_feat)                       # (B, C)
-        modal = self.multi_modal_query_embedding(self.modal)      # (K, C)
-        intent_tokens = base.unsqueeze(1) + modal.unsqueeze(0)    # (B, K, C)
+        focal_feat = encoding[:, 0]  # (B, C)
+        base = self.intent_init(focal_feat)  # (B, C)
+        modal = self.multi_modal_query_embedding(self.modal)  # (K, C)
+        intent_tokens = base.unsqueeze(1) + modal.unsqueeze(0)  # (B, K, C)
         return intent_tokens
 
     # ────────────────────────────────────────────────────────────────────────
-    def freeze_update_path(self) -> None:
-        """Freeze parameters used only by per-segment intent refinement.
-
-        This is for the `intent_update=False` mode where refine() is skipped
-        during forward. Keeping these params trainable would trigger DDP
-        unused-parameter errors when find_unused_parameters is disabled.
-        """
-        update_modules = [
-            self.intent_self_refine,
-            self.mode_id_embed_self,
-            self.motion_cross_attn,
-            self.motion_feedback_proj,
-            self.gate,
-        ]
-        if self.intent_coarse_to_fine:
-            update_modules.extend([
-                self.intent_global_refine,
-                self.intent_local_refine,
-                self.intent_fine_refine,
-            ])
-        else:
-            update_modules.append(self.intent_refine)
-
-        for module in update_modules:
-            for param in module.parameters():
-                param.requires_grad = False
-
-    # ────────────────────────────────────────────────────────────────────────
-    def refine(
+    def process(
         self,
         intent_tokens: torch.Tensor,
-        context: torch.Tensor,
-        motion_last: torch.Tensor,
-        seg_idx: int,
-        context_mask=None,
-        detach_motion_input: bool = False,
-    ) -> torch.Tensor:
-        """Coarse-to-fine intent refinement with motion feedback.
+        map_encoding: torch.Tensor,
+        social_encoding: torch.Tensor,
+        map_mask: torch.Tensor = None,
+        social_mask: torch.Tensor = None,
+        seg_idx: int = 0,
+    ):
+        """Independent intent processing for one segment.
 
         Args:
-            intent_tokens: (B, K, C)  current intent state
-            context:       (B, L, C)  map/scene context for this segment
-            motion_last:   (B, K, C)  last-step motion query output (for feedback)
-            seg_idx:       int        current segment index in [0, 5]
-            context_mask:  (B, L) bool key-padding mask (True = ignore), optional
+            intent_tokens:   (B, K, C)
+            map_encoding:    (B, M, C)
+            social_encoding: (B, N, C) social context
+            map_mask:        (B, M) bool True=ignore
+            social_mask:     (B, N) bool True=ignore
+            seg_idx:         int current segment index
         Returns:
-            intent_tokens: (B, K, C)  updated intent tokens
+            intent_updated: (B, K, C)  new intent tokens (direct replacement)
+            coarse_disp:    (B, K, L, 2) raw displacements (loss adds GT starts)
+            coarse_probs:   (B, K)     auxiliary mode probabilities (logits)
         """
         B, K, C = intent_tokens.shape
-        L = context.size(1)
+        L = self.segment_len
 
-        # ── Select refinement blocks ───────────────────────────────────────
-        if self.intent_coarse_to_fine:
-            if seg_idx < 2:
-                refine_blocks = self.intent_global_refine
-            elif seg_idx < 4:
-                refine_blocks = self.intent_local_refine
-            else:
-                refine_blocks = self.intent_fine_refine
-        else:
-            refine_blocks = self.intent_refine
-
-        # Expand: treat B×K as batch for cross-attn
-        # intent_flat:      (B*K, 1, C)
-        # context_expanded: (B*K, L, C)
+        # ── 1) Scene cross-attention ─────────────────────────────────────────
         intent_flat = intent_tokens.reshape(B * K, 1, C)
-        context_expanded = (
-            context.unsqueeze(1).expand(-1, K, -1, -1).reshape(B * K, L, C)
-        )
-        if context_mask is not None:
-            # context_mask: (B, L) → (B*K, L)
-            mask_expanded = (
-                context_mask.unsqueeze(1).expand(-1, K, -1).reshape(B * K, L)
+
+        if self.scene_context == "split":
+            # --- Map cross-attn: intent Q × map KV ---
+            M = map_encoding.size(-2)
+            if map_encoding.dim() == 4:
+                map_expanded = map_encoding.reshape(B * K, M, C)
+            else:
+                map_expanded = (
+                    map_encoding.unsqueeze(1).expand(-1, K, -1, -1).reshape(B * K, M, C)
+                )
+            map_mask_exp = None
+            if map_mask is not None:
+                map_mask_exp = map_mask.unsqueeze(1).expand(-1, K, -1).reshape(B * K, M)
+            for blk in self.map_cross_attn:
+                intent_flat = blk(
+                    intent_flat, map_expanded, key_padding_mask=map_mask_exp
+                )
+
+            # --- Social cross-attn: intent Q × social KV ---
+            N = social_encoding.size(-2)
+            if social_encoding.dim() == 4:
+                social_expanded = social_encoding.reshape(B * K, N, C)
+            else:
+                social_expanded = (
+                    social_encoding.unsqueeze(1).expand(-1, K, -1, -1).reshape(B * K, N, C)
+                )
+            social_mask_exp = None
+            if social_mask is not None:
+                social_mask_exp = social_mask.unsqueeze(1).expand(-1, K, -1).reshape(B * K, N)
+            for blk in self.social_cross_attn:
+                intent_flat = blk(
+                    intent_flat, social_expanded, key_padding_mask=social_mask_exp
+                )
+        else:  # "concat" — DeMo-style single scene cross-attn
+            scene_ctx = torch.cat([map_encoding, social_encoding], dim=1)  # (B, M+N, C)
+            scene_ctx_exp = (
+                scene_ctx.unsqueeze(1).expand(-1, K, -1, -1)
+                .reshape(B * K, scene_ctx.size(1), C)
             )
-        else:
-            mask_expanded = None
+            scene_mask_exp = None
+            if map_mask is not None or social_mask is not None:
+                _map_mask = map_mask if map_mask is not None else torch.zeros(B, map_encoding.size(1), dtype=torch.bool, device=intent_tokens.device)
+                _social_mask = social_mask if social_mask is not None else torch.zeros(B, social_encoding.size(1), dtype=torch.bool, device=intent_tokens.device)
+                scene_mask = torch.cat([_map_mask, _social_mask], dim=1)
+                scene_mask_exp = scene_mask.unsqueeze(1).expand(-1, K, -1).reshape(B * K, -1)
+            for blk in self.scene_cross_attn:
+                intent_flat = blk(
+                    intent_flat, scene_ctx_exp, key_padding_mask=scene_mask_exp
+                )
 
-        intent_updated = intent_flat
-        for blk in refine_blocks:
-            intent_updated = blk(
-                intent_updated, context_expanded, key_padding_mask=mask_expanded
-            )                                                      # (B*K, 1, C)
-        intent_updated = intent_updated.reshape(B, K, C)           # (B, K, C)
+        intent_updated = intent_flat.reshape(B, K, C)  # (B, K, C)
 
-        # ── Motion cross-attn: intent reads motion features (Fix 5) ──────
-        # Detach motion to avoid intent gradients affecting motion branch
-        motion_input = motion_last.detach() if detach_motion_input else motion_last
-        motion_proj = self.motion_feedback_proj(motion_input)        # (B, K, C)
-        # Each intent token (Q) attends to all K motion features (KV)
-        intent_updated = self.motion_cross_attn(
-            intent_updated, motion_proj
-        )                                                          # (B, K, C)
+        # ── 2) Mode self-attn (K modes interact) ────────────────────────────
+        intent_sa_input = intent_updated
+        for blk in self.mode_self_attn:
+            intent_sa_input = blk(intent_sa_input)
+        intent_updated = intent_sa_input  # (B, K, C) — direct update
 
-        # ── Intent self-attn across modes (K) + mode_id anchor (Fix 3) ──
-        mode_id = self.mode_id_embed_self.weight.unsqueeze(0).expand(B, -1, -1)  # (B, K, C)
-        intent_updated = intent_updated + mode_id
-        for blk in self.intent_self_refine:
-            intent_updated = blk(intent_updated)                    # (B, K, C)
+        # ── 3) Auxiliary coarse trajectory output ────────────────────────────
+        # Raw displacements — loss function adds GT segment starts to decouple
+        # from proposer's position accumulation errors.
+        coarse_disp = self.coarse_traj_head(intent_updated)  # (B, K, L*2)
+        coarse_disp = coarse_disp.reshape(B, K, L, 2)  # (B, K, L, 2)
 
-        # ── Gated residual update ────────────────────────────────────────────
-        gate_input = torch.cat([intent_tokens, motion_proj], dim=-1)  # (B, K, 2C)
-        gate_val = self.gate(gate_input)                             # (B, K, C) ∈ (0,1)
+        coarse_probs = self.coarse_prob_head(intent_updated).squeeze(-1)  # (B, K)
 
-        # Final intent = old + gate * (refined - old)
-        intent_tokens = intent_tokens + gate_val * (intent_updated - intent_tokens)
-
-        return intent_tokens
-
-    # ────────────────────────────────────────────────────────────────────────
-    def forward(self, encoding: torch.Tensor) -> torch.Tensor:
-        """Shortcut: just initialise tokens (used at model startup)."""
-        return self.init_intent_tokens(encoding)
+        return intent_updated, coarse_disp, coarse_probs

@@ -1,22 +1,36 @@
 """
-ISDA: Intent-State Decoupled Autoregressive Prediction.
+ISDA v2: Intent-State Decoupled Autoregressive Prediction (plan_revised).
+
+Core idea: DeMo-style Intent/State dual-stream decoupling adapted to ISDA's
+AR segmented framework, forming "dual-stream persistent + intra-segment
+coupled prediction" architecture.
 
 Model structure:
-  ┌─── Scene Encoder (from DeMo) ────────────────────────────────────────┐
+  ┌─── Scene Encoder (from DeMo, unchanged) ─────────────────────────────┐
   │  Agent Mamba + Lane MLP + Type/Pos embed + Scene Transformer          │
   └──────────────────────────────────────────────────────────────────────┘
               ↓ encoding (B, N+M, C)
-  ┌─── ISDA Dual-Stream Decoder ─────────────────────────────────────────┐
-  │  1. Init intent tokens (IntentStream)                                  │
-  │  2. Init state  tokens (PhysicsState)                                  │
-  │  3. AR loop for S=6 segments × L=10 steps                             │
-  │     a. ContextUpdate – map relpos + social update                      │
-  │     b. MotionStream  – cross-attn + BiMamba + output heads             │
-  │     c. PhysicsState  – extract kinematics + build next state token     │
-  │     d. IntentStream  – coarse-to-fine refine with motion feedback      │
+  ┌─── ISDA v2 Dual-Stream Decoder ─────────────────────────────────────┐
+  │  For each segment seg_idx = 0..5:                                     │
+  │  ┌─ Independent Stream Processing ──────────────────────────────────┐ │
+  │  │  Intent (B,K,C): map cross-attn + mode self-attn → coarse traj  │ │
+  │  │  State  (B,L,C): social cross-attn + BiMamba → dense traj       │ │
+  │  └──────────────────────────────────────────────────────────────────┘ │
+  │  ┌─ Coupling + Proposer ────────────────────────────────────────────┐ │
+  │  │  coupled = intent[:,:,None] + state[:,None,:] → (B,K,L,C)       │ │
+  │  │  Proposer: map/social cross-attn → Mamba → mode self-attn       │ │
+  │  │  → output heads → seg_pos, seg_scale, seg_heading, seg_conc     │ │
+  │  └──────────────────────────────────────────────────────────────────┘ │
+  │  ┌─ Refiner (optional) ────────────────────────────────────────────┐  │
+  │  │  Residual refinement of proposer output                         │  │
+  │  └──────────────────────────────────────────────────────────────────┘ │
+  │  ┌─ Segment Update ────────────────────────────────────────────────┐  │
+  │  │  State carry = state_processed[:,-1] → temporal_expand_mlp      │  │
+  │  │  Intent already updated in independent processing               │  │
+  │  │  Social: H_id + PE(rel_pos) rebuild                             │  │
+  │  │  Map: query-side PE(focal_pos) update only                      │  │
+  │  └──────────────────────────────────────────────────────────────────┘ │
   └──────────────────────────────────────────────────────────────────────┘
-              ↓ y_hat (B,K,60,2), scal (B,K,60,2),
-                heading_hat (B,K,60), conc (B,K,60), pi (B,K)
 """
 
 from typing import Optional
@@ -25,12 +39,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .layers.lane_embedding import LaneEmbeddingLayer
-from .layers.transformer_blocks import Block, Cross_Block
+from .layers.transformer_blocks import Block
 from .layers.mamba.vim_mamba import create_block
 from .layers.intent_stream import IntentStream
-from .layers.motion_stream import MotionStream, MotionRefiner
-from .layers.context_update import ContextUpdate
-from .layers.physics_state import PhysicsState
+from .layers.state_stream import StateStream
+from .layers.proposer import Proposer
+from .layers.context_update import ContextUpdateV2
+from .layers.motion_stream import MotionRefiner
 
 from timm.models.layers import DropPath
 try:
@@ -40,11 +55,11 @@ except ImportError:
 
 
 class ISDAModel(nn.Module):
-    """ISDA: Intent-State Decoupled Autoregressive Trajectory Predictor."""
+    """ISDA v2: Dual-Stream Decoupled AR Trajectory Predictor."""
 
     NUM_SEGMENTS = 6
     SEGMENT_LEN = 10
-    FUTURE_STEPS = 60    # = NUM_SEGMENTS * SEGMENT_LEN
+    FUTURE_STEPS = 60  # = NUM_SEGMENTS * SEGMENT_LEN
 
     def __init__(
         self,
@@ -55,38 +70,20 @@ class ISDAModel(nn.Module):
         drop_path: float = 0.2,
         future_steps: int = 60,
         num_modes: int = 6,
-        use_social_update: bool = True,
-        intent_coarse_to_fine: bool = False,
         use_heading: bool = True,
-        detach_intent_input_mode: str = "no_detach",
-        detach_intent_switch_epoch: int = 40,
-        intent_update: bool = True,
-        pi_mode: str = "fusion",
-        motion_mode: str = "base",
         use_refiner: bool = True,
+        scene_context: str = "split",
     ) -> None:
         super().__init__()
 
         self.embed_dim = embed_dim
         self.num_modes = num_modes
-        self.use_social_update = use_social_update
+        self.scene_context = scene_context
         self.use_heading = use_heading
-        self.detach_intent_input_mode = detach_intent_input_mode
-        self.detach_intent_switch_epoch = detach_intent_switch_epoch
-        self.intent_update = intent_update
-        self.pi_mode = pi_mode
-        self.motion_mode = motion_mode
         self.use_refiner = use_refiner
 
-        valid_modes = {"no_detach", "detach", "2_stages"}
-        if self.detach_intent_input_mode not in valid_modes:
-            raise ValueError(
-                f"Invalid detach_intent_input_mode: {self.detach_intent_input_mode}. "
-                f"Choose from {sorted(valid_modes)}"
-            )
-
         # ════════════════════════════════════════════════════════════════════
-        # Scene Encoder  (identical to DeMo)
+        # Scene Encoder (identical to DeMo / ISDA v1)
         # ════════════════════════════════════════════════════════════════════
         self.hist_embed_mlp = nn.Sequential(
             nn.Linear(4, 64),
@@ -132,36 +129,30 @@ class ISDAModel(nn.Module):
         self.lane_type_embed = nn.Parameter(torch.Tensor(3, embed_dim))
 
         # ════════════════════════════════════════════════════════════════════
-        # ISDA Decoder Modules
+        # ISDA v2 Decoder Modules
         # ════════════════════════════════════════════════════════════════════
 
-        # Time query for 60 future steps (shared across segments)
-        self.time_embedding_mlp = nn.Sequential(
-            nn.Linear(1, 64),
-            nn.GELU(),
-            nn.Linear(64, embed_dim),
-        )
-
-        # Intent stream
+        # Intent stream (K modes, spatial intent)
         self.intent_stream = IntentStream(
-            dim=embed_dim,
-            num_modes=num_modes,
-            intent_coarse_to_fine=intent_coarse_to_fine,
-        )
-        if not self.intent_update:
-            self.intent_stream.freeze_update_path()
-
-        # Motion stream (per-segment decoder)
-        self.motion_stream = MotionStream(
             dim=embed_dim,
             num_modes=num_modes,
             num_segments=self.NUM_SEGMENTS,
             segment_len=self.SEGMENT_LEN,
-            motion_mode=motion_mode,
+            scene_context=scene_context,
+        )
+
+        # State stream (L=10 time steps, temporal dynamics)
+        self.state_stream = StateStream(dim=embed_dim, scene_context=scene_context)
+
+        # Proposer (coupled query → segment predictions)
+        self.proposer = Proposer(
+            dim=embed_dim,
+            num_modes=num_modes,
+            segment_len=self.SEGMENT_LEN,
             return_refiner_features=use_refiner,
         )
 
-        # Motion refiner (DONUT-style residual correction)
+        # Refiner (optional, DONUT-style residual correction)
         if self.use_refiner:
             self.motion_refiner = MotionRefiner(
                 dim=embed_dim,
@@ -169,43 +160,16 @@ class ISDAModel(nn.Module):
                 segment_len=self.SEGMENT_LEN,
             )
 
-        # Context update
-        self.context_update = ContextUpdate(
-            dim=embed_dim, use_social_update=use_social_update
+        # Context update (feature reuse + dynamic position)
+        self.context_update = ContextUpdateV2(dim=embed_dim)
+
+        # ── Mode probability (pi) ────────────────────────────────────────────
+        # DeMo-style: max-pool coupled features over segments, then MLP → pi
+        self.pi_head = nn.Sequential(
+            nn.Linear(embed_dim, 64),
+            nn.GELU(),
+            nn.Linear(64, 1),
         )
-
-        # Physics / state
-        self.physics_state = PhysicsState(dim=embed_dim)
-
-        # ── Mode probability (pi) from motion stream ─────────────────────────
-        # pi_mode="fusion":  intent (Q) attends to motion (KV), then cat
-        # pi_mode="motion":  pure motion pooling, no intent involvement
-        valid_pi_modes = {"fusion", "motion"}
-        if self.pi_mode not in valid_pi_modes:
-            raise ValueError(
-                f"Invalid pi_mode: {self.pi_mode}. "
-                f"Choose from {sorted(valid_pi_modes)}"
-            )
-
-        if self.pi_mode == "fusion":
-            # Cross-attention: intent_tokens (Q) attend to all segments' motion_last (KV)
-            self.pi_motion_aggregator = Cross_Block(dim=embed_dim)
-            # pi_head takes concatenated [intent_tokens || motion_aggregated]
-            self.pi_head = nn.Sequential(
-                nn.Linear(embed_dim * 2, embed_dim),
-                nn.GELU(),
-                nn.Linear(embed_dim, 1),
-            )
-        else:  # "motion"
-            # Temporal cross-attention to aggregate S motion_last features
-            # Uses a learnable query token per mode to read all segments
-            self.pi_motion_query = nn.Parameter(torch.randn(1, 1, embed_dim) * 0.02)
-            self.pi_motion_temporal_attn = Cross_Block(dim=embed_dim)
-            self.pi_head = nn.Sequential(
-                nn.Linear(embed_dim, embed_dim),
-                nn.GELU(),
-                nn.Linear(embed_dim, 1),
-            )
 
         self._init_weights()
 
@@ -235,9 +199,9 @@ class ISDAModel(nn.Module):
         """Encode agents + lanes into a shared scene representation.
 
         Returns:
-            x_encoder: (B, N+M, C)
+            x_encoder:      (B, N+M, C)
             key_valid_mask: (B, N+M) bool
-            N: number of agents in this batch
+            N: number of agents
             M: number of lanes
         """
         hist_valid_mask = data["x_valid_mask"]
@@ -255,7 +219,6 @@ class ISDAModel(nn.Module):
         hist_feat = hist_feat.view(B * N, L, D)
         hist_feat_key_valid = hist_key_valid_mask.view(B * N)
 
-        # Unidirectional Mamba for temporal agent encoding
         actor_feat = self.hist_embed_mlp(
             hist_feat[hist_feat_key_valid].contiguous()
         )
@@ -274,14 +237,13 @@ class ISDAModel(nn.Module):
             prenorm=False,
             residual_in_fp32=True,
         )
-        actor_feat = actor_feat[:, -1]                              # last step
+        actor_feat = actor_feat[:, -1]
         actor_feat_tmp = torch.zeros(
             B * N, actor_feat.shape[-1], device=actor_feat.device
         )
         actor_feat_tmp[hist_feat_key_valid] = actor_feat
-        actor_feat = actor_feat_tmp.view(B, N, actor_feat.shape[-1])  # (B, N, C)
+        actor_feat = actor_feat_tmp.view(B, N, actor_feat.shape[-1])
 
-        # Lane encoding
         lane_valid_mask = data["lane_valid_mask"]
         lane_normalized = data["lane_positions"] - data["lane_centers"].unsqueeze(-2)
         lane_normalized = torch.cat(
@@ -289,9 +251,8 @@ class ISDAModel(nn.Module):
         )
         B, M, Ll, Dl = lane_normalized.shape
         lane_feat = self.lane_embed(lane_normalized.view(-1, Ll, Dl).contiguous())
-        lane_feat = lane_feat.view(B, M, -1)                       # (B, M, C)
+        lane_feat = lane_feat.view(B, M, -1)
 
-        # Type + position embeddings
         x_centers = torch.cat([data["x_centers"], data["lane_centers"]], dim=1)
         angles = torch.cat(
             [data["x_angles"][:, :, -1], data["lane_angles"]], dim=1
@@ -305,8 +266,7 @@ class ISDAModel(nn.Module):
         actor_feat = actor_feat + actor_type_embed
         lane_feat = lane_feat + lane_type_embed
 
-        # Scene context
-        x_encoder = torch.cat([actor_feat, lane_feat], dim=1)       # (B, N+M, C)
+        x_encoder = torch.cat([actor_feat, lane_feat], dim=1)
         key_valid_mask = torch.cat(
             [data["x_key_valid_mask"], data["lane_key_valid_mask"]], dim=1
         )
@@ -328,26 +288,26 @@ class ISDAModel(nn.Module):
         data: dict,
         current_epoch: Optional[int] = None,
     ) -> dict:
-        """ISDA dual-stream AR decoding loop."""
+        """ISDA v2 dual-stream AR decoding loop (plan_revised §4)."""
         B = x_encoder.size(0)
         K = self.num_modes
         S = self.NUM_SEGMENTS
         L = self.SEGMENT_LEN
 
         # ── Split social and map encodings ───────────────────────────────────
-        social_encoding = x_encoder[:, :N]                         # (B, N, C)
-        map_encoding = x_encoder[:, N:]                            # (B, M, C)
+        social_encoding = x_encoder[:, :N]  # (B, N, C) — H_id (frozen identity)
+        map_encoding = x_encoder[:, N:]     # (B, M, C) — fixed K/V for all segments
 
-        social_mask = ~data["x_key_valid_mask"]                    # (B, N) True=ignore
-        map_mask = ~data["lane_key_valid_mask"]                    # (B, M) True=ignore
+        social_mask = ~data["x_key_valid_mask"]  # (B, N) True=ignore
+        map_mask = ~data["lane_key_valid_mask"]  # (B, M) True=ignore
 
-        # ── Initialise intent and state ──────────────────────────────────────
-        intent_tokens = self.intent_stream.init_intent_tokens(x_encoder)  # (B,K,C)
-        state_token = self.physics_state.init_state_token(
-            x_encoder, K, intent_tokens=intent_tokens
-        )                                                          # (B,K,C)
+        # ── Initialise intent tokens (B, K, C) ──────────────────────────────
+        intent_tokens = self.intent_stream.init_intent_tokens(x_encoder)
 
-        # Focal agent initial position: last historical step
+        # ── Initialise state carry (B, C) ────────────────────────────────────
+        state_carry = self.state_stream.init_carry(x_encoder)  # (B, C)
+
+        # ── Focal agent initial position ─────────────────────────────────────
         last_pos = (
             data["x_positions"][:, 0, -1]
             .unsqueeze(1)
@@ -355,77 +315,108 @@ class ISDAModel(nn.Module):
             .contiguous()
         )  # (B, K, 2)
 
-        # Other agents' initial positions (for l_others auxiliary loss)
-        others_last_pos: Optional[torch.Tensor] = None
+        # ── Others initial positions ─────────────────────────────────────────
+        others_current_pos = None
         if N > 1:
-            others_last_pos = data["x_positions"][:, 1:N, -1]     # (B, N-1, 2)
+            others_current_pos = data["x_positions"][:, 1:N, -1]  # (B, N-1, 2)
 
-        # ── Time query (60 time steps) ───────────────────────────────────────
-        time = torch.arange(self.FUTURE_STEPS, device=x_encoder.device) * 0.1 + 0.1
-        time = time.unsqueeze(-1)                                  # (60, 1)
-        base_time_query = self.time_embedding_mlp(time)            # (60, C)
-        base_time_query = base_time_query.unsqueeze(0).expand(B, -1, -1)  # (B,60,C)
-
-        # ── AR loop ──────────────────────────────────────────────────────────
+        # ── AR loop collectors ───────────────────────────────────────────────
         traj_segs, scale_segs, heading_segs, conc_segs = [], [], [], []
         traj_segs_prop, scale_segs_prop = [], []
         heading_segs_prop, conc_segs_prop = [], []
-        all_others_trajs = []    # auxiliary social prediction targets
+        all_others_trajs = []
         phys_velocity, phys_accel = [], []
-        motion_lasts = []        # collect per-segment motion features for pi
+        motion_lasts = []
+
+        # Dense auxiliary collectors (state stream)
+        all_dense_segs = []
+        # Coarse auxiliary collectors (intent stream)
+        all_coarse_trajs = []
+        all_coarse_probs = []
+
         last_scale_end: Optional[torch.Tensor] = None
 
-        # Social tokens used by focal cross-attn (updated each segment)
-        social_others_for_focal = social_encoding[:, 1:] if N > 1 else None  # (B, N-1, C)
-        # Dedicated rollout state for others trajectory prediction (decoupled)
-        others_rollout_state = social_encoding[:, 1:] if N > 1 else None      # (B, N-1, C)
-
         for seg_idx in range(S):
-            # Focal position for map update: mean across modes (detached)
-            focal_pos_for_update = last_pos.mean(dim=1).detach()   # (B, 2)
+            # Focal position for context update: mean across modes for state stream, per-mode for intent/proposer
+            focal_pos_mean = last_pos.mean(dim=1).detach()  # (B, 2)
+            focal_pos_modes = last_pos.detach()             # (B, K, 2)
 
-            # ── 1) Context update ────────────────────────────────────────────
-            lane_centers = data["lane_centers"]                    # (B, M, 2)
+            # ── 1) Context update ─────────────────────────────────────────────
+            lane_centers = data["lane_centers"]
+            
+            # Shared context update for state stream
             (
-                map_enc_cur,
-                social_others_updated,
-                others_rollout_state_next,
-                others_last_pos_next,
+                map_query_pe_mean,
+                social_tokens_mean,
+                others_end_pos,
                 others_traj,
-            ) = \
-                self.context_update(
-                    map_encoding=map_encoding,
-                    social_token_focal=social_others_for_focal if N > 1 else social_encoding,
-                    others_rollout_state=others_rollout_state if N > 1 else social_encoding,
-                    lane_centers=lane_centers,
-                    focal_pos=focal_pos_for_update,
-                    others_last_pos=others_last_pos if N > 1 else None,
-                )
-            if others_last_pos_next is not None:
-                others_last_pos = others_last_pos_next
-            if N > 1:
-                social_others_for_focal = social_others_updated
-                others_rollout_state = others_rollout_state_next
+            ) = self.context_update(
+                map_encoding=map_encoding,
+                h_id=social_encoding,
+                lane_centers=lane_centers,
+                focal_pos=focal_pos_mean,
+                others_current_pos=others_current_pos if N > 1 else None,
+            )
+            
+            # Per-mode context update for intent stream and proposer
+            (
+                map_query_pe_modes,
+                social_tokens_modes,
+                _,
+                _,
+            ) = self.context_update(
+                map_encoding=map_encoding,
+                h_id=social_encoding,
+                lane_centers=lane_centers,
+                focal_pos=focal_pos_modes,
+                others_current_pos=others_current_pos if N > 1 else None,
+            )
+
+            if others_end_pos is not None:
+                others_current_pos = others_end_pos
             if others_traj is not None:
                 all_others_trajs.append(others_traj)
 
-            # Include focal agent in social for cross-attn
-            social_enc_full = (
-                torch.cat([social_encoding[:, :1], social_others_for_focal], dim=1)
-                if N > 1
-                else social_encoding
-            )                                                      # (B, N, C)
-            social_mask_full = social_mask                         # (B, N)
+            # Map encoding with query-side PE for this segment
+            map_enc_mean = map_encoding + map_query_pe_mean  # (B, M, C)
+            map_enc_modes = map_encoding.unsqueeze(1) + map_query_pe_modes  # (B, K, M, C)
 
-            # ── 2) Motion stream ─────────────────────────────────────────────
-            time_query_seg = base_time_query[:, seg_idx * L: (seg_idx + 1) * L]
+            # ── 2) Independent stream processing ──────────────────────────────
 
-            # Build motion_history for cross-segment temporal attention
-            motion_history = None
-            if self.motion_mode == "temporal_attn" and len(motion_lasts) > 0:
-                # Stack all previous segments' motion_last: (B, K, num_prev, C)
-                motion_history = torch.stack(motion_lasts, dim=2)
+            # --- Intent stream: map + social cross-attn + mode self-attn → coarse disp
+            intent_tokens, coarse_disp, coarse_probs = self.intent_stream.process(
+                intent_tokens=intent_tokens,
+                map_encoding=map_enc_modes,
+                social_encoding=social_tokens_modes,
+                map_mask=map_mask,
+                social_mask=social_mask,
+                seg_idx=seg_idx,
+            )
+            all_coarse_trajs.append(coarse_disp)   # (B, K, L, 2) raw displacements
+            all_coarse_probs.append(coarse_probs)  # (B, K)
 
+            # --- State stream: temporal expand → map + social cross-attn + BiMamba
+            state_tokens = self.state_stream.expand_state_tokens(
+                carry=state_carry, seg_idx=seg_idx
+            )  # (B, L, C)
+            state_processed, state_carry_next, dense_pred_seg = (
+                self.state_stream.process(
+                    state_tokens=state_tokens,
+                    map_encoding=map_enc_mean,
+                    social_encoding=social_tokens_mean,
+                    map_mask=map_mask,
+                    social_mask=social_mask,
+                )
+            )
+            all_dense_segs.append(dense_pred_seg)  # (B, L, 2)
+
+            # ── 3) Coupling: intent + state → (B, K, L, C) ──────────────────
+            coupled_query = (
+                intent_tokens.unsqueeze(2)     # (B, K, 1, C)
+                + state_processed.unsqueeze(1) # (B, 1, L, C)
+            )  # → (B, K, L, C)
+
+            # ── 4) Proposer ───────────────────────────────────────────────────
             (
                 seg_pos_prop,
                 seg_scale_prop,
@@ -434,29 +425,28 @@ class ISDAModel(nn.Module):
                 motion_last,
                 scale_end,
                 proposer_features,
-            ) = self.motion_stream(
-                time_query=time_query_seg,
-                intent_tokens=intent_tokens,
-                state_token=state_token,
-                social_encoding=social_enc_full,
-                map_encoding=map_enc_cur,
+                velocity,
+                accel,
+            ) = self.proposer(
+                coupled_query=coupled_query,
+                social_encoding=social_tokens_modes,
+                map_encoding=map_enc_modes,
                 last_pos=last_pos,
-                seg_idx=seg_idx,
-                social_mask=social_mask_full,
+                social_mask=social_mask,
                 map_mask=map_mask,
-                last_scale_end=last_scale_end,
-                motion_history=motion_history,
             )
 
             last_scale_end = scale_end
 
-            # Store proposer outputs
             traj_segs_prop.append(seg_pos_prop)
             scale_segs_prop.append(seg_scale_prop)
             heading_segs_prop.append(seg_heading_prop)
             conc_segs_prop.append(seg_conc_prop)
 
-            # ── 2b) Refiner (DONUT-style residual correction) ────────────────
+            phys_velocity.append(velocity)
+            phys_accel.append(accel)
+
+            # ── 5) Refiner (optional) ─────────────────────────────────────────
             if self.use_refiner:
                 (
                     seg_pos,
@@ -468,9 +458,9 @@ class ISDAModel(nn.Module):
                     proposed_pos=seg_pos_prop,
                     proposed_heading=seg_heading_prop,
                     intent_tokens=intent_tokens,
-                    social_encoding=social_enc_full,
-                    map_encoding=map_enc_cur,
-                    social_mask=social_mask_full,
+                    social_encoding=social_tokens_modes,
+                    map_encoding=map_enc_modes,
+                    social_mask=social_mask,
                     map_mask=map_mask,
                 )
             else:
@@ -483,89 +473,58 @@ class ISDAModel(nn.Module):
             scale_segs.append(seg_scale)
             heading_segs.append(seg_heading)
             conc_segs.append(seg_conc)
-            motion_lasts.append(motion_last)         # (B, K, C)
+            motion_lasts.append(motion_last)  # (B, K, C)
 
-            # ── 3) Update carry-over position (stop-gradient for AR stability) ─
-            # Use REFINED position when refiner is enabled
-            seg_end_pos = seg_pos[:, :, -1].detach()               # (B, K, 2)
+            # ── 6) Segment update ────────────────────────────────────────────
+            # Position carry-over (stop-gradient)
+            seg_end_pos = seg_pos[:, :, -1].detach()  # (B, K, 2)
+            last_pos = seg_end_pos
 
-            # ── 4) Physics state ──────────────────────────────────────────
-            velocity, accel = self.physics_state.extract_kinematics(motion_last)
-            phys_velocity.append(velocity)
-            phys_accel.append(accel)
-            # Direct token path: motion_last → next state (no physics injection)
-            state_token = self.physics_state.build_next_state_token(
-                motion_last=motion_last,
-            )
+            # State carry: Mamba last-step state → next segment
+            state_carry = state_carry_next
 
-            # ── 5) Intent refine (optional) ─────────────────────────────────
-            if self.intent_update:
-                if self.detach_intent_input_mode == "detach":
-                    detach_motion_input = True
-                elif self.detach_intent_input_mode == "no_detach":
-                    detach_motion_input = False
-                else:
-                    detach_motion_input = (current_epoch is not None and current_epoch < self.detach_intent_switch_epoch)
-
-                intent_tokens = self.intent_stream.refine(
-                    intent_tokens=intent_tokens,
-                    context=map_enc_cur,
-                    motion_last=motion_last,
-                    seg_idx=seg_idx,
-                    context_mask=map_mask,
-                    detach_motion_input=detach_motion_input,
-                )
-
-            last_pos = seg_end_pos                                 # (B, K, 2)
+            # Intent already updated in step 2 (direct update)
 
         # ── Assemble outputs ─────────────────────────────────────────────────
-        y_hat = torch.cat(traj_segs, dim=2)                        # (B, K, 60, 2)
-        scal = torch.cat(scale_segs, dim=2)                        # (B, K, 60, 2)
-        heading_hat = torch.cat(heading_segs, dim=2)               # (B, K, 60)
-        conc = torch.cat(conc_segs, dim=2)                         # (B, K, 60)
+        y_hat = torch.cat(traj_segs, dim=2)           # (B, K, 60, 2)
+        scal = torch.cat(scale_segs, dim=2)           # (B, K, 60, 2)
+        heading_hat = torch.cat(heading_segs, dim=2)  # (B, K, 60)
+        conc = torch.cat(conc_segs, dim=2)            # (B, K, 60)
 
-        # Assemble proposer outputs (for auxiliary loss when refiner is used)
+        # Proposer outputs
         if self.use_refiner:
-            y_hat_prop = torch.cat(traj_segs_prop, dim=2)          # (B, K, 60, 2)
-            scal_prop = torch.cat(scale_segs_prop, dim=2)          # (B, K, 60, 2)
-            heading_hat_prop = torch.cat(heading_segs_prop, dim=2) # (B, K, 60)
-            conc_prop = torch.cat(conc_segs_prop, dim=2)           # (B, K, 60)
+            y_hat_prop = torch.cat(traj_segs_prop, dim=2)
+            scal_prop = torch.cat(scale_segs_prop, dim=2)
+            heading_hat_prop = torch.cat(heading_segs_prop, dim=2)
+            conc_prop = torch.cat(conc_segs_prop, dim=2)
         else:
             y_hat_prop = scal_prop = heading_hat_prop = conc_prop = None
 
-        # ── Mode probability: motion-aware pi ──────────────────────────────
-        # Stack all segments' motion features: (B, K, S, C)
-        motion_all = torch.stack(motion_lasts, dim=2)              # (B, K, S, C)
-        C = intent_tokens.size(-1)
+        # ── Mode probability (pi) ───────────────────────────────────────────
+        # DeMo-style: max-pool coupled features over segments, then MLP
+        motion_all = torch.stack(motion_lasts, dim=2)  # (B, K, S, C)
+        motion_pooled = motion_all.max(dim=2)[0]       # (B, K, C)
+        pi_logit = self.pi_head(motion_pooled).squeeze(-1)  # (B, K)
 
-        if self.pi_mode == "fusion":
-            # Intent (Q) attends to all motion segments (KV)
-            intent_q = intent_tokens.reshape(B * K, 1, C)          # (B*K, 1, C)
-            motion_kv = motion_all.reshape(B * K, S, C)            # (B*K, S, C)
-            motion_agg = self.pi_motion_aggregator(
-                intent_q, motion_kv
-            ).reshape(B, K, C)                                     # (B, K, C)
-            pi_input = torch.cat([intent_tokens, motion_agg], dim=-1)  # (B, K, 2C)
-            pi_logit = self.pi_head(pi_input).squeeze(-1)          # (B, K)
-        else:  # "motion"
-            # Learnable query attends to motion segments (pure motion pi)
-            pi_q = self.pi_motion_query.expand(B * K, -1, -1)      # (B*K, 1, C)
-            motion_kv = motion_all.reshape(B * K, S, C)            # (B*K, S, C)
-            motion_agg = self.pi_motion_temporal_attn(
-                pi_q, motion_kv
-            ).reshape(B, K, C)                                     # (B, K, C)
-            pi_logit = self.pi_head(motion_agg).squeeze(-1)        # (B, K)
+        # ── Physics outputs ──────────────────────────────────────────────────
+        phys_velocity_out = torch.stack(phys_velocity, dim=2)  # (B, K, S, 2)
+        phys_accel_out = torch.stack(phys_accel, dim=2)
 
-        # Stack physics outputs  (B, K, S, 2)
-        phys_velocity_out = torch.stack(phys_velocity, dim=2)      # (B, K, S, 2)
-        phys_accel_out = torch.stack(phys_accel, dim=2)            # (B, K, S, 2)
-
-        # Others aux trajectories: list of len S of (B, N-1, 10, 2)
+        # ── Others aux trajectories ──────────────────────────────────────────
         others_trajs_stacked = (
-            torch.stack(all_others_trajs, dim=2)                   # (B,N-1,S,10,2)
+            torch.stack(all_others_trajs, dim=2)  # (B, N-1, S, 10, 2)
             if all_others_trajs
             else None
         )
+
+        # ── Dense auxiliary (state stream): concat 6 segs → (B, 60, 2) ──────
+        dense_pred = torch.cat(all_dense_segs, dim=1)  # (B, 60, 2)
+
+        # ── Coarse auxiliary (intent stream): concat & stack ─────────────────
+        # coarse_disp: list of (B, K, L, 2) raw displacements → (B, K, 60, 2)
+        coarse_disp_full = torch.cat(all_coarse_trajs, dim=2)  # (B, K, 60, 2)
+        # coarse_probs: list of (B, K) → mean across segments
+        coarse_probs_full = torch.stack(all_coarse_probs, dim=2).mean(dim=2)  # (B, K)
 
         return {
             "y_hat": y_hat,
@@ -573,17 +532,21 @@ class ISDAModel(nn.Module):
             "scal": scal,
             "heading_hat": heading_hat,
             "conc": conc,
-            "phys_velocity": phys_velocity_out,    # for L_phys
-            "phys_accel": phys_accel_out,           # for L_phys
-            "traj_segs": traj_segs,                 # list of (B,K,L,2) for L_cont
-            "others_trajs": others_trajs_stacked,   # for L_others aux loss
-            # Proposer outputs for auxiliary loss (None if no refiner)
+            "phys_velocity": phys_velocity_out,
+            "phys_accel": phys_accel_out,
+            "traj_segs": traj_segs,
+            "others_trajs": others_trajs_stacked,
+            # Proposer outputs
             "y_hat_prop": y_hat_prop,
             "scal_prop": scal_prop,
             "heading_hat_prop": heading_hat_prop,
             "conc_prop": conc_prop,
             "traj_segs_prop": traj_segs_prop if self.use_refiner else None,
-            # DeMo-compat aliases (used by val metrics & submission)
+            # New dual-stream auxiliary outputs
+            "dense_pred": dense_pred,              # (B, 60, 2) state aux
+            "coarse_disp": coarse_disp_full,       # (B, K, 60, 2) raw displacements
+            "coarse_probs": coarse_probs_full,     # (B, K) intent aux probs
+            # DeMo-compat aliases
             "new_y_hat": None,
             "new_pi": None,
             "scal_new": None,

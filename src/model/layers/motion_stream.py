@@ -390,8 +390,8 @@ class MotionRefiner(nn.Module):
             refined_conc:     (B, K, L)
         """
         B, K, L, C = proposer_features.shape
-        N = social_encoding.size(1)
-        M = map_encoding.size(1)
+        N = social_encoding.size(-2)
+        M = map_encoding.size(-2)
 
         # ── Encode proposed trajectory (detached pos/head) ───────────────────
         prop_input = torch.cat([
@@ -409,9 +409,12 @@ class MotionRefiner(nn.Module):
         refiner_query = refiner_query.reshape(B * K, L, C)         # (B*K, L, C)
 
         # ── 1) Map cross-attn ────────────────────────────────────────────────
-        map_exp = (
-            map_encoding.unsqueeze(1).expand(-1, K, -1, -1).reshape(B * K, M, C)
-        )
+        if map_encoding.dim() == 4:
+            map_exp = map_encoding.reshape(B * K, M, C)
+        else:
+            map_exp = (
+                map_encoding.unsqueeze(1).expand(-1, K, -1, -1).reshape(B * K, M, C)
+            )
         map_mask_exp = None
         if map_mask is not None:
             map_mask_exp = map_mask.unsqueeze(1).expand(-1, K, -1).reshape(B * K, M)
@@ -421,9 +424,12 @@ class MotionRefiner(nn.Module):
             )
 
         # ── 2) Social cross-attn ─────────────────────────────────────────────
-        social_exp = (
-            social_encoding.unsqueeze(1).expand(-1, K, -1, -1).reshape(B * K, N, C)
-        )
+        if social_encoding.dim() == 4:
+            social_exp = social_encoding.reshape(B * K, N, C)
+        else:
+            social_exp = (
+                social_encoding.unsqueeze(1).expand(-1, K, -1, -1).reshape(B * K, N, C)
+            )
         social_mask_exp = None
         if social_mask is not None:
             social_mask_exp = social_mask.unsqueeze(1).expand(-1, K, -1).reshape(B * K, N)
